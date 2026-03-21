@@ -13,6 +13,7 @@ local auto_follow = true
 local follow_outside_bounds = true
 local debug_mode = true
 local zoom_increment = 0.5  -- How much to increase/decrease zoom each time
+local pan_margin = 0.15     -- % of visible area as lazy-pan dead zone (0 = always center, 0.45 = very lazy)
 
 -- Internal state
 local source = nil
@@ -30,6 +31,8 @@ local original_scale = {x = 1.0, y = 1.0}
 local original_bounds = {type = 0, x = 0, y = 0}
 local source_size = {width = 0, height = 0}
 local current_zoom_level = 1.0  -- Track current zoom level
+local viewport_x = 0           -- Current viewport top-left in source coords (lazy pan)
+local viewport_y = 0
 
 -- Mouse tracking
 local win_point = nil
@@ -143,7 +146,9 @@ function update_source()
     original_bounds = {type = obs.OBS_BOUNDS_NONE, x = 0, y = 0}
     source_size = {width = 0, height = 0}
     current_zoom_level = 1.0
-    
+    viewport_x = 0
+    viewport_y = 0
+
     -- Get new source and sceneitem
     if source_name and source_name ~= "" and source_name ~= "<None>" then
         source = obs.obs_get_source_by_name(source_name)
@@ -198,37 +203,36 @@ function update_source()
     end
 end
 
--- Calculate zoom transform
-function calculate_zoom_transform(mouse_pos, zoom_level)
+-- Calculate zoom transform from a given viewport top-left (vx, vy) in source coords
+function calculate_zoom_transform(vx, vy, zoom_level)
     -- Get the size of what's currently displayed
     local display_width, display_height = get_source_display_size()
-    
+
     if display_width == 0 or display_height == 0 then
         display_width = source_size.width
         display_height = source_size.height
     end
-    
+
     -- The visible portion of the source at this zoom level
     local visible_width = display_width / zoom_level
     local visible_height = display_height / zoom_level
-    
-    -- Center this visible area on the mouse
-    local source_x = mouse_pos.x - visible_width / 2
-    local source_y = mouse_pos.y - visible_height / 2
-    
+
+    local source_x = vx
+    local source_y = vy
+
     -- Clamp if not following outside bounds
     if not follow_outside_bounds then
         source_x = clamp(source_x, 0, display_width - visible_width)
         source_y = clamp(source_y, 0, display_height - visible_height)
     end
-    
+
     -- To show this area at original size, we need to scale up
     local scale = zoom_level  -- Scale up by zoom level
-    
+
     -- Calculate new position: original position offset by the source area we're showing
     local pos_x = original_pos.x - (source_x * scale)
     local pos_y = original_pos.y - (source_y * scale)
-    
+
     return {
         pos_x = pos_x,
         pos_y = pos_y,
@@ -239,6 +243,45 @@ function calculate_zoom_transform(mouse_pos, zoom_level)
         visible_width = visible_width,
         visible_height = visible_height
     }
+end
+
+-- Update viewport_x/y using lazy pan: only move viewport when mouse exits the dead zone
+function update_lazy_pan_viewport(mouse_pos, zoom_level)
+    local display_width, display_height = get_source_display_size()
+    if display_width == 0 or display_height == 0 then
+        display_width = source_size.width
+        display_height = source_size.height
+    end
+
+    local visible_width  = display_width  / zoom_level
+    local visible_height = display_height / zoom_level
+
+    local margin_x = pan_margin * visible_width
+    local margin_y = pan_margin * visible_height
+
+    -- Push zone boundaries in source coordinates
+    local left   = viewport_x + margin_x
+    local right  = viewport_x + visible_width  - margin_x
+    local top    = viewport_y + margin_y
+    local bottom = viewport_y + visible_height - margin_y
+
+    if mouse_pos.x < left then
+        viewport_x = mouse_pos.x - margin_x
+    elseif mouse_pos.x > right then
+        viewport_x = mouse_pos.x - (visible_width - margin_x)
+    end
+
+    if mouse_pos.y < top then
+        viewport_y = mouse_pos.y - margin_y
+    elseif mouse_pos.y > bottom then
+        viewport_y = mouse_pos.y - (visible_height - margin_y)
+    end
+
+    -- Clamp to valid range
+    if not follow_outside_bounds then
+        viewport_x = clamp(viewport_x, 0, display_width  - visible_width)
+        viewport_y = clamp(viewport_y, 0, display_height - visible_height)
+    end
 end
 
 -- Apply zoom transform to scene item
@@ -282,24 +325,37 @@ function apply_zoom_transform(transform_data)
 end
 
 -- Apply zoom at a specific level
-function apply_zoom_at_level(zoom_level)
-    if not source or not sceneitem then 
+-- init_viewport: if true, center viewport on mouse (used on first zoom-in)
+function apply_zoom_at_level(zoom_level, init_viewport)
+    if not source or not sceneitem then
         log("ERROR: Source not properly initialized")
         return false
     end
-    
-    -- Get mouse position
+
     local mouse_pos = get_mouse_position()
-    
-    -- Calculate zoom transform
-    local transform_data = calculate_zoom_transform(mouse_pos, zoom_level)
-    
+
+    if init_viewport then
+        -- Center viewport on mouse for the initial zoom
+        local display_width, display_height = get_source_display_size()
+        if display_width == 0 or display_height == 0 then
+            display_width = source_size.width
+            display_height = source_size.height
+        end
+        local visible_width  = display_width  / zoom_level
+        local visible_height = display_height / zoom_level
+        viewport_x = mouse_pos.x - visible_width  / 2
+        viewport_y = mouse_pos.y - visible_height / 2
+    end
+
+    -- Calculate zoom transform from current viewport position
+    local transform_data = calculate_zoom_transform(viewport_x, viewport_y, zoom_level)
+
     -- Apply transform
     if not apply_zoom_transform(transform_data) then
         log("ERROR: Failed to apply zoom transform!")
         return false
     end
-    
+
     current_zoom_level = zoom_level
     return true
 end
@@ -319,8 +375,8 @@ function zoom_in()
         return
     end
     
-    -- Apply zoom at the configured level
-    if not apply_zoom_at_level(zoom_value) then
+    -- Apply zoom at the configured level, centering viewport on mouse
+    if not apply_zoom_at_level(zoom_value, true) then
         log("ERROR: Failed to apply zoom!")
         return
     end
@@ -454,10 +510,12 @@ function zoom_out()
     is_zoomed = false
     is_following = false
     current_zoom_level = 1.0
-    
+    viewport_x = 0
+    viewport_y = 0
+
     -- Safe timer stop
     stop_timer_safe()
-    
+
     log("=== ZOOMED OUT (restored original transform) ===")
 end
 
@@ -481,48 +539,49 @@ end
 
 -- Timer functions for mouse following
 function update_follow()
-    if not is_following or not is_zoomed or not source or not sceneitem then 
+    if not is_following or not is_zoomed or not source or not sceneitem then
         if timer_active then
             stop_timer_safe()
         end
-        return 
+        return
     end
-    
-    -- Get mouse position
+
+    -- Get mouse position and update viewport via lazy pan
     local mouse_pos = get_mouse_position()
-    
-    -- Calculate new transform at current zoom level
-    local new_transform = calculate_zoom_transform(mouse_pos, current_zoom_level)
-    
+    update_lazy_pan_viewport(mouse_pos, current_zoom_level)
+
+    -- Calculate target transform from the (possibly updated) viewport position
+    local new_transform = calculate_zoom_transform(viewport_x, viewport_y, current_zoom_level)
+
     -- Get current position for interpolation
     local current_pos = obs.vec2()
     local current_scale = obs.vec2()
-    
+
     local success = pcall(function()
         obs.obs_sceneitem_get_pos(sceneitem, current_pos)
         obs.obs_sceneitem_get_scale(sceneitem, current_scale)
     end)
-    
+
     if not success then
         log("ERROR: Could not get current transform")
         return
     end
-    
+
     -- Smooth interpolation
     local new_pos_x = lerp(current_pos.x, new_transform.pos_x, follow_speed)
     local new_pos_y = lerp(current_pos.y, new_transform.pos_y, follow_speed)
-    
+
     -- Only update if we've moved significantly
     if math.abs(new_pos_x - current_pos.x) > 0.5 or math.abs(new_pos_y - current_pos.y) > 0.5 then
         local vec2 = obs.vec2()
-        
+
         -- Update position
         vec2.x = new_pos_x
         vec2.y = new_pos_y
         pcall(function()
             obs.obs_sceneitem_set_pos(sceneitem, vec2)
         end)
-        
+
         -- Keep scale at current zoom level
         vec2.x = current_zoom_level
         vec2.y = current_zoom_level
@@ -655,6 +714,7 @@ function script_properties()
     -- Zoom settings
     obs.obs_properties_add_float_slider(props, "zoom_value", "Zoom Level", 1.1, 5.0, 0.1)
     obs.obs_properties_add_float_slider(props, "follow_speed", "Follow Speed", 0.01, 1.0, 0.01)
+    obs.obs_properties_add_float_slider(props, "pan_margin", "Pan Margin (lazy zone %)", 0.0, 0.45, 0.01)
     obs.obs_properties_add_bool(props, "auto_follow", "Auto Follow When Zoomed")
     obs.obs_properties_add_bool(props, "follow_outside_bounds", "Follow Outside Source Bounds")
     obs.obs_properties_add_bool(props, "debug_mode", "Debug Mode")
@@ -743,11 +803,12 @@ function script_update(settings)
     source_name = obs.obs_data_get_string(settings, "source") or ""
     zoom_value = obs.obs_data_get_double(settings, "zoom_value") or 2.0
     follow_speed = obs.obs_data_get_double(settings, "follow_speed") or 0.25
+    pan_margin = obs.obs_data_get_double(settings, "pan_margin") or 0.15
     auto_follow = obs.obs_data_get_bool(settings, "auto_follow") or true
     follow_outside_bounds = obs.obs_data_get_bool(settings, "follow_outside_bounds") or true
     debug_mode = obs.obs_data_get_bool(settings, "debug_mode") or true
-    
-    log(string.format("Settings updated - Source: '%s', Zoom: %.1f", source_name, zoom_value))
+
+    log(string.format("Settings updated - Source: '%s', Zoom: %.1f, Pan margin: %.2f", source_name, zoom_value, pan_margin))
     
     if source_name ~= old_source then
         update_source()
@@ -757,6 +818,7 @@ end
 function script_defaults(settings)
     obs.obs_data_set_default_double(settings, "zoom_value", 2.0)
     obs.obs_data_set_default_double(settings, "follow_speed", 0.25)
+    obs.obs_data_set_default_double(settings, "pan_margin", 0.15)
     obs.obs_data_set_default_bool(settings, "auto_follow", true)
     obs.obs_data_set_default_bool(settings, "follow_outside_bounds", true)
     obs.obs_data_set_default_bool(settings, "debug_mode", true)
@@ -769,6 +831,7 @@ function script_load(settings)
     source_name = obs.obs_data_get_string(settings, "source") or ""
     zoom_value = obs.obs_data_get_double(settings, "zoom_value") or 2.0
     follow_speed = obs.obs_data_get_double(settings, "follow_speed") or 0.25
+    pan_margin = obs.obs_data_get_double(settings, "pan_margin") or 0.15
     auto_follow = obs.obs_data_get_bool(settings, "auto_follow") or true
     follow_outside_bounds = obs.obs_data_get_bool(settings, "follow_outside_bounds") or true
     debug_mode = obs.obs_data_get_bool(settings, "debug_mode") or true
